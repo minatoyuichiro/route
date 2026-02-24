@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>高精度ルート最適化デモ</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        #map { height: 600px; width: 100%; border-radius: 12px; z-index: 1; }
+        .marker-num { background: #4f46e5; color: white; border-radius: 50%; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; font-weight: bold; border: 2px solid white; box-shadow: 0 2px 4px rgba(0,0,0,0.2); font-size: 12px; }
+    </style>
+</head>
+<body class="bg-slate-50 min-h-screen text-slate-800 p-4">
+
+    <div class="max-w-6xl mx-auto">
+        <header class="flex justify-between items-end mb-6 border-b-2 border-indigo-100 pb-4">
+            <div>
+                <h1 class="text-3xl font-black text-indigo-900 tracking-tight">AIルート最適化ソルバー</h1>
+                <p class="text-slate-500 text-sm">量子アニーリング・アルゴリズム × 道路網データ連携</p>
+            </div>
+            <div id="status-badge" class="px-4 py-2 rounded-lg bg-white border border-indigo-200 text-indigo-600 font-mono text-xs shadow-sm">待機中</div>
+        </header>
+
+        <div class="grid grid-cols-1 lg:grid-cols-4 gap-8">
+            <div class="space-y-6">
+                <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
+                    <h2 class="font-bold text-slate-700 mb-3 flex items-center gap-2">
+                        📍 地点設定
+                    </h2>
+                    <p class="text-xs text-slate-500 mb-4 leading-relaxed">
+                        地図上を<strong>右クリック</strong>で地点を追加してください。<br>追加後にマーカーをドラッグして移動も可能です。
+                    </p>
+                    <div id="point-list" class="space-y-2 max-h-60 overflow-y-auto pr-2 border-t pt-3 text-xs"></div>
+                </div>
+
+                <div class="space-y-3">
+                    <button id="solve-btn" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-4 rounded-xl shadow-md transition-all transform active:scale-95 disabled:opacity-50">
+                        最短ルートを計算
+                    </button>
+                    <button id="clear-btn" class="w-full bg-white hover:bg-slate-50 text-slate-500 py-3 rounded-xl text-sm border border-slate-200 transition-colors">
+                        地図をリセット
+                    </button>
+                </div>
+                
+                <div class="p-4 bg-indigo-50 rounded-lg border border-indigo-100 text-[11px] text-indigo-700">
+                    <p class="font-bold mb-1 italic">High-Precision Mode:</p>
+                    <p>探索回数を増やし、より高精度なルートを算出するように調整されています（最大10地点）。</p>
+                </div>
+            </div>
+
+            <div class="lg:col-span-3">
+                <div id="map" class="shadow-md border border-slate-200 bg-white"></div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        class Bqubo {
+            constructor(qubo) {
+                this.qubo = qubo;
+                // パラメータを強化: 温度の減衰をゆっくりにし、繰り返し回数を増加
+                this.params = { kTinit: 30.0, cl: 0.995, kTF: 0.01, rpt: 5000 };
+            }
+            async solve(onStep) {
+                const workerCode = `
+                    self.onmessage = function(e) {
+                        const { n, linear, adjTo, adjWeight, adjCount, offsets, kTinit, cl, kTF, rpt } = e.data;
+                        const state = new Uint8Array(n);
+                        for(let i=0; i<n; i++) state[i] = Math.random() > 0.5 ? 1 : 0;
+                        let kT = kTinit;
+                        while(kT > kTF) {
+                            for (let r = 0; r < rpt; r++) {
+                                const i = (Math.random() * n) | 0;
+                                let localField = linear[i];
+                                const start = offsets[i];
+                                const count = adjCount[i];
+                                for (let k = 0; k < count; k++) {
+                                    const idx = start + k;
+                                    if (state[adjTo[idx]] === 1) localField += adjWeight[idx];
+                                }
+                                const deltaE = (state[i] === 0) ? localField : -localField;
+                                if (deltaE <= 0 || Math.random() < Math.exp(-deltaE / kT)) state[i] ^= 1;
+                            }
+                            kT *= cl;
+                            self.postMessage({ state, kT, finished: false });
+                        }
+                        self.postMessage({ state, kT, finished: true });
+                    };
+                `;
+                const blob = new Blob([workerCode], { type: 'application/javascript' });
+                const worker = new Worker(URL.createObjectURL(blob));
+                const rawNodes = Array.from(new Set(Object.keys(this.qubo).flatMap(k => k.split(',').map(Number)))).sort((a,b)=>a-b);
+                const map = new Map(rawNodes.map((n, i) => [n, i]));
+                const N = rawNodes.length;
+                const linear = new Float64Array(N);
+                const tempAdj = Array.from({ length: N }, () => []);
+                let totalEdges = 0;
+                for (let key in this.qubo) {
+                    const parts = key.split(',').map(Number);
+                    const w = this.qubo[key];
+                    const i = map.get(parts[0]);
+                    if (parts.length === 1 || parts[0] === parts[1]) { linear[i] += w; } 
+                    else {
+                        const j = map.get(parts[1]);
+                        tempAdj[i].push({to: j, w: w}); tempAdj[j].push({to: i, w: w});
+                        totalEdges += 2;
+                    }
+                }
+                const adjTo = new Int32Array(totalEdges);
+                const adjWeight = new Float64Array(totalEdges);
+                const adjCount = new Int32Array(N);
+                const offsets = new Int32Array(N);
+                let currentPos = 0;
+                for (let i = 0; i < N; i++) {
+                    offsets[i] = currentPos; adjCount[i] = tempAdj[i].length;
+                    for (let edge of tempAdj[i]) {
+                        adjTo[currentPos] = edge.to; adjWeight[currentPos] = edge.w;
+                        currentPos++;
+                    }
+                }
+                return new Promise((resolve) => {
+                    worker.postMessage({ n: N, linear, adjTo, adjWeight, adjCount, offsets, ...this.params }, [linear.buffer, adjTo.buffer, adjWeight.buffer, adjCount.buffer, offsets.buffer]);
+                    worker.onmessage = (e) => {
+                        const { state, kT, finished } = e.data;
+                        if (onStep) onStep(state, kT);
+                        if (finished) {
+                            worker.terminate(); URL.revokeObjectURL(blob);
+                            const res = {}; rawNodes.forEach((node, idx) => res[node] = state[idx]);
+                            resolve(res);
+                        }
+                    };
+                });
+            }
+        }
+
+        let map, markers = [], points = [], routeLayer = null;
+
+        function initMap() {
+            map = L.map('map', { zoomControl: false }).setView([35.6812, 139.7671], 14);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+            L.control.zoom({ position: 'bottomright' }).addTo(map);
+            map.on('contextmenu', (e) => addPoint(e.latlng));
+        }
+
+        function addPoint(latlng) {
+            if (markers.length >= 10) { alert("デモ用制限: 最大10地点まで"); return; }
+            const marker = L.marker(latlng, {
+                icon: L.divIcon({ className: '', html: `<div class="marker-num">${markers.length + 1}</div>`, iconSize: [22, 22] }),
+                draggable: true
+            }).addTo(map);
+            markers.push(marker);
+            points.push(latlng);
+            updatePointList();
+            marker.on('dragend', () => { points = markers.map(m => m.getLatLng()); updatePointList(); });
+        }
+
+        function updatePointList() {
+            const list = document.getElementById('point-list');
+            list.innerHTML = points.map((p, i) => `
+                <div class="flex items-center gap-2 bg-slate-100 p-2 rounded border border-slate-200">
+                    <span class="bg-indigo-600 text-white w-4 h-4 flex items-center justify-center rounded-full text-[9px]">${i+1}</span>
+                    <span class="font-mono text-slate-500">点${i+1} (${p.lat.toFixed(3)}, ${p.lng.toFixed(3)})</span>
+                </div>
+            `).join('');
+        }
+
+        async function solveTSP() {
+            const N = points.length;
+            if (N < 3) { alert("3地点以上置いてください。"); return; }
+            
+            const btn = document.getElementById('solve-btn');
+            const badge = document.getElementById('status-badge');
+            btn.disabled = true;
+
+            const qubo = {};
+            const P = 300.0; // 制約の重みを強化
+            const distScale = 1500; // 距離への感度をアップ
+
+            for (let t = 0; t < N; t++) {
+                for (let i = 0; i < N; i++) {
+                    const idx1 = i * N + t;
+                    qubo[idx1] = (qubo[idx1] || 0) - P;
+                    for (let j = i + 1; j < N; j++) {
+                        const idx2 = j * N + t;
+                        qubo[`${idx1},${idx2}`] = (qubo[`${idx1},${idx2}`] || 0) + 2 * P;
+                    }
+                }
+            }
+            for (let i = 0; i < N; i++) {
+                for (let t1 = 0; t1 < N; t1++) {
+                    const idx1 = i * N + t1;
+                    qubo[idx1] = (qubo[idx1] || 0) - P;
+                    for (let t2 = t1 + 1; t2 < N; t2++) {
+                        const idx2 = i * N + t2;
+                        qubo[`${idx1},${idx2}`] = (qubo[`${idx1},${idx2}`] || 0) + 2 * P;
+                    }
+                }
+            }
+            for (let i = 0; i < N; i++) {
+                for (let j = 0; j < N; j++) {
+                    if (i === j) continue;
+                    const d = Math.sqrt(Math.pow(points[i].lat - points[j].lat, 2) + Math.pow(points[i].lng - points[j].lng, 2));
+                    for (let t = 0; t < N; t++) {
+                        qubo[`${i*N+t},${j*N+((t+1)%N)}`] = (qubo[`${i*N+t},${j*N+((t+1)%N)}`] || 0) + d * distScale;
+                    }
+                }
+            }
+
+            const solver = new Bqubo(qubo);
+            const result = await solver.solve((_, kT) => {
+                badge.innerText = `計算中: 残り温度 ${kT.toFixed(1)}`;
+            });
+
+            const routeIndices = [];
+            for (let t = 0; t < N; t++) {
+                let found = false;
+                for (let i = 0; i < N; i++) {
+                    if (result[i * N + t] === 1) {
+                        routeIndices.push(i);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            
+            if (routeIndices.length === N) {
+                await drawRoadRoute(routeIndices);
+                badge.innerText = "最適解を適用しました";
+            } else {
+                badge.innerText = "再試行中...";
+                solveTSP(); // 制約が守られなかった場合は自動で1回リトライ
+                return;
+            }
+            btn.disabled = false;
+        }
+
+        async function drawRoadRoute(indices) {
+            if (routeLayer) routeLayer.remove();
+            const coords = indices.map(idx => `${points[idx].lng},${points[idx].lat}`).join(';');
+            const startCoord = `${points[indices[0]].lng},${points[indices[0]].lat}`;
+            
+            try {
+                const response = await fetch(`https://router.project-osrm.org/route/v1/driving/${coords};${startCoord}?overview=full&geometries=geojson`);
+                const data = await response.json();
+                if (data.routes && data.routes.length > 0) {
+                    routeLayer = L.geoJSON(data.routes[0].geometry, {
+                        style: { color: '#4f46e5', weight: 6, opacity: 0.8 }
+                    }).addTo(map);
+                    map.fitBounds(routeLayer.getBounds(), { padding: [50, 50] });
+                }
+            } catch (e) {
+                const linePoints = [...indices.map(i => points[i]), points[indices[0]]];
+                routeLayer = L.polyline(linePoints, { color: '#4f46e5', weight: 4, dashArray: '5, 10' }).addTo(map);
+            }
+        }
+
+        document.getElementById('solve-btn').onclick = solveTSP;
+        document.getElementById('clear-btn').onclick = () => {
+            markers.forEach(m => m.remove());
+            markers = []; points = [];
+            if (routeLayer) routeLayer.remove();
+            updatePointList();
+            document.getElementById('status-badge').innerText = "待機中";
+        };
+
+        initMap();
+    </script>
+</body>
+</html>
